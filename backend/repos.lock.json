@@ -1,0 +1,15 @@
+{
+  "dafny": {
+    "repo": "https://github.com/smercas/dafny-incremental-compilation.git",
+    "branch": "new-protection",
+    "commit": "04fd7ab72a475c1ba6c8922335bf80e5db11b641"
+  },
+  "boogie": {
+    "branch": "custom-boogie",
+    "commit": "3242412d1c2552b64cf7b093100ed78b46ef3187"
+  },
+  "aipmda": {
+    "branch": "rollback2",
+    "commit": "9dd5e5df3c12523396188b4c0527f6a90bfec4a8"
+  }
+}

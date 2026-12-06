@@ -1,133 +1,128 @@
-// Finds the {:ipm} lemma in a Dafny file and turns its proof body into the
-// tactics the IPM prototype understands. Does not depend on VS Code.
-
 export interface IpmLemma {
-  ipmLine: number;    // line of the {:ipm} annotation (0-based)
-  bodyStart: number;  // offset of the "{" that opens the lemma body
-  bodyEnd: number;    // offset of the matching "}"
-  firstLine: number;  // line of the opening "{"
-  lastLine: number;   // line of the closing "}"
+  name: string;
+  ipmLine: number;
+  firstLine: number;
+  lastLine: number;
+  bodyStart: number;
+  bodyEnd: number;
 }
 
 export interface TacticStep {
-  line: number;   // 0-based line in the .dfy file
-  tactic: string; // what we send to the prototype, e.g. "case (x % 2 == 0)"
+  line: number;
+  tactic: string;
 }
 
-// Replaces the contents of // and /* */ comments with spaces (newlines kept),
-// so offsets and line numbers stay the same but comments are never matched.
-export function maskComments(text: string): string {
-  const out = text.split("");
-  let i = 0;
-  while (i < text.length) {
-    if (text.startsWith("//", i)) {
-      while (i < text.length && text[i] !== "\n") {
-        out[i++] = " ";
-      }
-    } else if (text.startsWith("/*", i)) {
-      const end = text.indexOf("*/", i + 2);
-      const stop = end < 0 ? text.length : end + 2;
-      for (; i < stop; i++) {
-        if (text[i] !== "\n") {
-          out[i] = " ";
-        }
-      }
-    } else if (text[i] === '"') {
-      // skip string literals so "//" inside a string is not a comment
-      i++;
-      while (i < text.length && text[i] !== '"' && text[i] !== "\n") {
-        i += text[i] === "\\" ? 2 : 1;
-      }
-      i++;
-    } else {
-      i++;
+// Replace comments without moving source offsets. Dafny block comments can nest.
+export function maskComments(source: string): string {
+  const chars = source.split("");
+  let depth = 0;
+  let quoted = false;
+  for (let i = 0; i < chars.length; i++) {
+    if (!depth && quoted) {
+      if (chars[i] === "\\") i++;
+      else if (chars[i] === '"') quoted = false;
+    } else if (!depth && chars[i] === '"') {
+      quoted = true;
+    } else if (!depth && source.startsWith("//", i)) {
+      while (i < chars.length && chars[i] !== "\n") chars[i++] = " ";
+    } else if (source.startsWith("/*", i)) {
+      depth++;
+      chars[i] = chars[++i] = " ";
+    } else if (depth && source.startsWith("*/", i)) {
+      depth--;
+      chars[i] = chars[++i] = " ";
+    } else if (depth && chars[i] !== "\n") {
+      chars[i] = " ";
     }
   }
-  return out.join("");
+  return chars.join("");
 }
 
-function lineOf(text: string, offset: number): number {
-  let n = 0;
-  for (let i = 0; i < offset; i++) {
-    if (text[i] === "\n") {
-      n++;
-    }
-  }
-  return n;
+function structuralText(code: string): string {
+  return code.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'/g, literal => literal.replace(/[^\n]/g, "~"));
 }
 
-// Locates the first lemma with an {:ipm} annotation and its body.
-export function findIpmLemma(text: string): IpmLemma | null {
-  const code = maskComments(text);
-  const ipm = code.indexOf("{:ipm}");
-  if (ipm < 0) {
-    return null;
-  }
-  // The body is the first "{" after the annotation that is not another attribute "{:".
-  let open = ipm + "{:ipm}".length;
-  while (open < code.length && !(code[open] === "{" && code[open + 1] !== ":")) {
-    open++;
-  }
-  if (open >= code.length) {
-    return null;
-  }
+function lineAt(source: string, offset: number): number {
+  return source.slice(0, offset).split("\n").length - 1;
+}
+
+function closingBrace(code: string, open: number): number {
   let depth = 0;
   for (let i = open; i < code.length; i++) {
-    if (code[i] === "{") {
-      depth++;
-    } else if (code[i] === "}") {
-      depth--;
-      if (depth === 0) {
-        return {
-          ipmLine: lineOf(text, ipm),
-          bodyStart: open,
-          bodyEnd: i,
-          firstLine: lineOf(text, open),
-          lastLine: lineOf(text, i),
-        };
-      }
+    if (code[i] === "{") depth++;
+    if (code[i] === "}" && --depth === 0) return i;
+  }
+  return -1;
+}
+
+export function findIpmLemma(source: string): IpmLemma | undefined {
+  const code = structuralText(maskComments(source));
+  const annotation = /\bensures\s*(?:\{:(?!\s*ipm\b)[^}]*\}\s*)*(\{:\s*ipm\s*\})/.exec(code);
+  if (!annotation) return;
+  const declarations = [...code.slice(0, annotation.index).matchAll(/\blemma\s+(?:\{:[^}]*\}\s*)*([\w']+)/g)];
+  const name = declarations.at(-1)?.[1];
+  if (!name) return;
+  const ipmOffset = annotation.index + annotation[0].length - annotation[1].length;
+  let open = code.indexOf("{", annotation.index + annotation[0].length);
+  while (open >= 0) {
+    const end = closingBrace(code, open);
+    if (end < 0) return;
+    const next = code.slice(end + 1).trimStart();
+    // A set literal in a postcondition can end immediately before the real
+    // proof body, an operator or a further specification clause.
+    const specificationContinues = (next.length > 0 && "{[(.,+*/%=<>!&|^-".includes(next[0])) ||
+      /^(?:ensures|requires|reads|modifies|decreases|in)\b/.test(next);
+    if (code[open + 1] !== ":" && !specificationContinues) {
+      return { name, ipmLine: lineAt(code, ipmOffset), firstLine: lineAt(code, open),
+        lastLine: lineAt(code, end), bodyStart: open, bodyEnd: end };
     }
+    open = code.indexOf("{", end + 1);
   }
-  return null; // unbalanced braces (the user is still typing)
 }
 
-// The prototype must start from the lemma with an empty body, otherwise Dafny
-// would already use the user's asserts. Newlines are kept so lines still match.
-export function withEmptyBody(text: string, lemma: IpmLemma): string {
-  const body = text.slice(lemma.bodyStart + 1, lemma.bodyEnd).replace(/[^\n]/g, " ");
-  return text.slice(0, lemma.bodyStart + 1) + body + text.slice(lemma.bodyEnd);
+export function withEmptyBody(source: string, lemma: IpmLemma): string {
+  const body = source.slice(lemma.bodyStart + 1, lemma.bodyEnd).replace(/[^\r\n]/g, " ");
+  return source.slice(0, lemma.bodyStart + 1) + body + source.slice(lemma.bodyEnd);
 }
 
-// Translates one line of the proof into a tactic, or null if the line is
-// only structure ("} else {", "}") or something we do not support yet.
-//   if (c) {         -> case (c)
-//   } else if (c) {  -> case (c)
-//   assert e;        -> assert e
-//   assume e;        -> assume e
-export function lineToTactic(line: string): string | null {
-  const s = line.trim().replace(/^}\s*else\s+/, "");
-  let m = /^if\s*(.*?)\s*\{?$/.exec(s);
-  if (m && m[1]) {
-    const cond = m[1].startsWith("(") && m[1].endsWith(")") ? m[1] : `(${m[1]})`;
-    return `case ${cond}`;
-  }
-  m = /^(assert|assume)\s+(.*?);?$/.exec(s);
-  if (m) {
-    return `${m[1]} ${m[2]}`;
-  }
-  return null;
-}
-
-// All tactics in the lemma body, in order, with the line they come from.
-export function extractTactics(text: string, lemma: IpmLemma): TacticStep[] {
-  // Only the text between the body braces, split into lines.
-  const body = maskComments(text).slice(lemma.bodyStart + 1, lemma.bodyEnd).split("\n");
+// Replay the source in order. An empty generated "by {}" is just an assertion;
+// a nonempty proof block has its own semantics and must not be silently discarded.
+export function extractTactics(source: string, lemma: IpmLemma): TacticStep[] {
+  const body = maskComments(source).slice(lemma.bodyStart + 1, lemma.bodyEnd);
+  const code = structuralText(body);
+  const tokens = /\s+|[{};]|\b(?:else|if|assert|assume)\b/gy;
+  const endAssertion = /;|\bby\s*\{/g;
   const steps: TacticStep[] = [];
-  body.forEach((src, i) => {
-    const tactic = lineToTactic(src);
-    if (tactic) {
-      steps.push({ line: lemma.firstLine + i, tactic });
+  let offset = 0;
+  while (offset < code.length) {
+    tokens.lastIndex = offset;
+    const token = tokens.exec(code)?.[0];
+    const line = () => lemma.firstLine + lineAt(body, offset);
+    if (!token) throw new Error("Instrucțiune IPM nerecunoscută la linia " + (line() + 1) + ".");
+    const start = tokens.lastIndex;
+    if (token === "if") {
+      const end = code.indexOf("{", start);
+      if (end < 0) throw new Error("Condiție incompletă la linia " + (line() + 1) + ".");
+      const condition = body.slice(start, end).trim().replace(/\r?\n\s*/g, " ");
+      steps.push({ line: line(), tactic: "case " + (condition.startsWith("(") && condition.endsWith(")") ? condition : "(" + condition + ")") });
+      offset = end + 1;
+    } else if (token === "assert" || token === "assume") {
+      endAssertion.lastIndex = start;
+      const end = endAssertion.exec(code);
+      if (!end) throw new Error("Aserțiune incompletă la linia " + (line() + 1) + ".");
+      const expression = body.slice(start, end.index).trim().replace(/\r?\n\s*/g, " ");
+      steps.push({ line: line(), tactic: token + " " + expression });
+      offset = endAssertion.lastIndex;
+      if (end[0] !== ";") {
+        const close = closingBrace(code, offset - 1);
+        if (close < 0 || code.slice(offset, close).trim()) {
+          throw new Error("Blocul «by» conține pași care nu pot fi redați de backend la linia " + (steps.at(-1)!.line + 1) + ".");
+        }
+        offset = close + 1;
+      }
+    } else {
+      offset = start;
     }
-  });
+  }
   return steps;
 }

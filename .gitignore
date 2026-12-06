@@ -1,6 +1,8 @@
 node_modules/
 out/
 *.vsix
+.backend/
+.vscode/settings.json
 .ipm/
 *.bpl
 *.smt2
