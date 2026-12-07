@@ -75,15 +75,18 @@ export class ProofNavigator implements vscode.HoverProvider, vscode.Disposable {
   private sessionLog(document: vscode.TextDocument, signal: AbortSignal) {
     this.log.appendLine(`\n=== ${basename(document.fileName)} (v${document.version}) ===`);
     const folder = vscode.workspace.getWorkspaceFolder(document.uri)?.uri;
-    let file: string | undefined;
+    const files: string[] = [];
     if (folder?.scheme === "file") {
       try {
         const dir = join(folder.fsPath, ".ipm");
         mkdirSync(dir, { recursive: true });
-        const path = join(dir, "last-run.log");
-        writeFileSync(path, "");
-        this.rawLogs.set(path, signal);
-        file = path;
+        // last-run.log: the latest session; <file>.log: the latest session of each file
+        // (kept separately so several examples can be compared afterwards).
+        for (const path of [join(dir, "last-run.log"), join(dir, basename(document.fileName) + ".log")]) {
+          writeFileSync(path, "");
+          this.rawLogs.set(path, signal);
+          files.push(path);
+        }
       } catch (error) {
         this.log.appendLine(errorText(error));
       }
@@ -91,7 +94,8 @@ export class ProofNavigator implements vscode.HoverProvider, vscode.Disposable {
     return (chunk: string) => {
       if (signal.aborted) return;
       this.log.append(clean(chunk));
-      if (file && this.rawLogs.get(file) === signal) {
+      for (const file of files) {
+        if (this.rawLogs.get(file) !== signal) continue;
         try {
           appendFileSync(file, chunk);
         } catch (error) {
