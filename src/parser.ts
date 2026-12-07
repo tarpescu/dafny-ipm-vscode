@@ -58,7 +58,7 @@ export function parseLastState(rawText: string): ProofState | null {
       otherGoals.push(line);
       continue;
     }
-    if (line.startsWith("Solver check status") || line.startsWith("Current goal not yet proved")) {
+    if (/^(Solver check status|Current goal not yet proved|\[Fallback\]|\[DEBUG|=== Working on)/.test(line)) {
       section = "none";
       continue;
     }
@@ -69,14 +69,23 @@ export function parseLastState(rawText: string): ProofState | null {
     }
   }
 
-  return { goalsRemaining, hypotheses, goal: goalLines.join(" "), otherGoals };
+  return goalLines.length ? { goalsRemaining, hypotheses, goal: goalLines.join(" "), otherGoals } : null;
+}
+
+// In the incremental backend the regular prompt prints only the active goal.
+// :show prints the complete pending list, then redraws that single-goal prompt.
+export const ACTIVE_PROMPT = "=== Working on proof index:";
+
+export function parseGoalList(output: string): ProofState | null {
+  const redraw = output.indexOf(ACTIVE_PROMPT);
+  return parseLastState(redraw < 0 ? output : output.slice(0, redraw) + PROMPT);
 }
 
 // When every goal is proved the prototype prints "Proof 0 of <goal>:" followed
 // by Dafny code and exits. Returns that code, or null if it is not there.
 export function parseFinalProof(rawText: string): string | null {
   const text = clean(rawText);
-  const match = /Proof \d+ of [^\n]*:\n([\s\S]*)$/.exec(text);
+  const match = /^Proof \d+ of [\s\S]*?:\n([\s\S]*)$/m.exec(text);
   if (!match) {
     return null;
   }

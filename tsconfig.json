@@ -1,13 +1,12 @@
 {
   "compilerOptions": {
-    "module": "commonjs",
     "target": "ES2022",
-    "lib": ["ES2022"],
-    "outDir": "out",
+    "module": "Node16",
+    "moduleDetection": "legacy",
     "rootDir": "src",
-    "sourceMap": true,
+    "outDir": "out",
     "strict": true,
-    "esModuleInterop": true
+    "sourceMap": true
   },
-  "include": ["src"]
+  "include": ["src/**/*.ts"]
 }
