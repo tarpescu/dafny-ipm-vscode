@@ -15,6 +15,7 @@ assert.strictEqual(parseLastState(STATE_TEXT.split("Enter a tactic")[0]), null);
 
 const proof = parseFinalProof(FINAL_TEXT);
 assert.ok(proof && proof.startsWith("if (x % 2 == 0)"));
+assert.strictEqual(parseFinalProof("Proof 0 of ((x > 0) ==>\n  (x >= 0)):\nassert true;\n"), "assert true;");
 
 // Prompt detection
 const P = "Enter a tactic (e.g., assert <expression>, :help, :quit): ";
