@@ -1,40 +1,65 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { IpmLemma, extractTactics, withEmptyBody } from "./proofScript";
-import { Invocation, runProof } from "./runner";
+import { AnalysisResult } from "./parser";
+import { Invocation, runAnalysis } from "./runner";
 
 export interface BackendOptions {
   localBackendPath: string;
+  pythonScriptsDir?: string;
+  extensionPath?: string;
   dockerCommand: string;
   container: string;
   prototypeDir: string;
   timeoutMs: number;
+  noSolve?: boolean;
 }
 
-export function sessionCommand(localPath: string, source: string, terminal: boolean, docker = "docker"): Invocation {
-  if (localPath) {
-    const bin = join(localPath, "venv", "Scripts");
-    return {
-      command: join(bin, "python.exe"), args: ["-u", join(localPath, "workdir", "dafny-incipm.py"), basename(source)],
-      cwd: dirname(source), env: { ...process.env, PATH: bin + delimiter + (process.env.PATH ?? ""), PYTHONUTF8: "1" },
-    };
+const OVERLAY_SCRIPTS = ["dafny-incipm.py", "smtinc.py", "ipm_locations.py"] as const;
+
+export function resolvePythonScriptsDir(configured = "", extensionPath = ""): string {
+  const candidates: string[] = [];
+  if (configured.trim()) candidates.push(configured.trim());
+  if (extensionPath) candidates.push(resolve(extensionPath, "..", "aipmda-work"));
+
+  for (const dir of candidates) {
+    if (OVERLAY_SCRIPTS.every(name => existsSync(join(dir, name)))) {
+      return dir;
+    }
   }
-  // Docker parses --mount as CSV, including quotes in paths with commas.
-  const mount = 'type=bind,"source=' + source.replaceAll('"', '""') + '",target=/mnt/input.dfy,readonly';
-  return { command: docker, args: ["run", "--rm", "--interactive", ...(terminal ? ["--tty"] : []),
-    "--pull=never", "--workdir", "/app/workdir", "--mount", mount, "aipmda", "sh", "-c",
-    "cp /mnt/input.dfy /tmp/proof.dfy && exec python -u /app/workdir/dafny-incipm.py /tmp/proof.dfy"] };
+  return "";
+}
+
+export function localAnalysisCommand(
+  localPath: string,
+  sourcePath: string,
+  scriptsDir = "",
+  noSolve = false,
+): Invocation {
+  const bin = join(localPath, "venv", "Scripts");
+  const scriptPath = scriptsDir ? join(scriptsDir, "dafny-incipm.py") : join(localPath, "workdir", "dafny-incipm.py");
+  const args = ["-u", scriptPath, "--dump-json"];
+  if (noSolve) args.push("--no-solve");
+  args.push(basename(sourcePath));
+  return {
+    command: join(bin, "python.exe"),
+    args,
+    cwd: dirname(sourcePath),
+    env: { ...process.env, PATH: bin + delimiter + (process.env.PATH ?? ""), PYTHONUTF8: "1" },
+  };
 }
 
 async function runningContainer(config: BackendOptions, signal: AbortSignal): Promise<string> {
   if (config.container) return config.container;
-  // Also support the running ipm-work container used by prototype/hover.
   try {
-    const info = await promisify(execFile)(config.dockerCommand, ["inspect", "--type", "container", "--format", "{{.State.Running}}", "ipm-work"],
-      { signal, windowsHide: true, timeout: 4000 });
+    const info = await promisify(execFile)(
+      config.dockerCommand,
+      ["inspect", "--type", "container", "--format", "{{.State.Running}}", "ipm-work"],
+      { signal, windowsHide: true, timeout: 4000 },
+    );
     return info.stdout.trim() === "true" ? "ipm-work" : "";
   } catch {
     signal.throwIfAborted();
@@ -42,29 +67,95 @@ async function runningContainer(config: BackendOptions, signal: AbortSignal): Pr
   }
 }
 
-export async function replay(source: string, lemma: IpmLemma, config: BackendOptions, signal: AbortSignal,
-  onOutput?: (chunk: string) => void) {
-  const steps = extractTactics(source, lemma);
-  const empty = withEmptyBody(source, lemma);
-  const container = config.localBackendPath ? "" : await runningContainer(config, signal);
-  if (container) {
-    // Stage the editor buffer inside the container. An existing /work bind mount
-    // is optional. The source is data on stdin, never part of the shell command.
-    const script = [
-      'set -eu', 'd=$(mktemp -d)', 'trap \'rm -rf "$d"\' EXIT',
-      'IFS= read -r payload', 'printf %s "$payload" | base64 -d > "$d/proof.dfy"',
-      'python -u dafny-incipm.py "$d/proof.dfy"',
+async function buildDockerInvocation(
+  source: string,
+  config: BackendOptions,
+  container: string,
+  scriptsDir: string,
+): Promise<Invocation> {
+  const extraFlags = config.noSolve ? " --no-solve" : "";
+  const lines: string[] = [Buffer.from(source, "utf8").toString("base64")];
+
+  let shellScript: string;
+  if (scriptsDir) {
+    // Stage the local modified Python scripts alongside proof.dfy in a temp dir
+    // and reuse dafny-ipm.yaml from the container's prototypeDir — no Docker rebuild needed.
+    for (const file of OVERLAY_SCRIPTS) {
+      const content = await readFile(join(scriptsDir, file));
+      lines.push(content.toString("base64"));
+    }
+    shellScript = [
+      "set -eu",
+      "d=$(mktemp -d)",
+      'trap \'rm -rf "$d"\' EXIT',
+      'IFS= read -r b_dfy && printf %s "$b_dfy" | base64 -d > "$d/proof.dfy"',
+      'IFS= read -r b_main && printf %s "$b_main" | base64 -d > "$d/dafny-incipm.py"',
+      'IFS= read -r b_smt && printf %s "$b_smt" | base64 -d > "$d/smtinc.py"',
+      'IFS= read -r b_loc && printf %s "$b_loc" | base64 -d > "$d/ipm_locations.py"',
+      'ln -sf "$(pwd)/dafny-ipm.yaml" "$d/dafny-ipm.yaml"',
+      `python -u "$d/dafny-incipm.py" --dump-json${extraFlags} "$d/proof.dfy"`,
     ].join("\n");
-    return runProof({ command: config.dockerCommand, args: ["exec", "-i", "-w", config.prototypeDir, container, "sh", "-c", script],
-      input: Buffer.from(empty).toString("base64") + "\n" }, steps, config.timeoutMs, signal, onOutput);
+  } else {
+    shellScript = [
+      "set -eu",
+      "d=$(mktemp -d)",
+      'trap \'rm -rf "$d"\' EXIT',
+      'IFS= read -r b_dfy && printf %s "$b_dfy" | base64 -d > "$d/proof.dfy"',
+      `python -u dafny-incipm.py --dump-json${extraFlags} "$d/proof.dfy"`,
+    ].join("\n");
   }
 
-  const session = await mkdtemp(join(tmpdir(), "dafny-ipm-"));
-  try {
-    const path = join(session, "proof.dfy");
-    await writeFile(path, empty, "utf8");
-    return await runProof(sessionCommand(config.localBackendPath, path, false, config.dockerCommand), steps, config.timeoutMs, signal, onOutput);
-  } finally {
-    await rm(session, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  const input = lines.join("\n") + "\n";
+
+  if (container) {
+    return {
+      command: config.dockerCommand,
+      args: ["exec", "-i", "-w", config.prototypeDir, container, "sh", "-c", shellScript],
+      input,
+    };
   }
+
+  return {
+    command: config.dockerCommand,
+    args: [
+      "run",
+      "--rm",
+      "--interactive",
+      "--pull=never",
+      "--workdir",
+      config.prototypeDir,
+      "aipmda",
+      "sh",
+      "-c",
+      shellScript,
+    ],
+    input,
+  };
+}
+
+// Run the non-interactive backend on the current editor source (as written, no body
+// emptying and no tactic replay) and return all {:ipm} verification conditions.
+export async function analyzeFile(
+  source: string,
+  config: BackendOptions,
+  signal: AbortSignal,
+  onOutput?: (chunk: string) => void,
+): Promise<AnalysisResult> {
+  const scriptsDir = resolvePythonScriptsDir(config.pythonScriptsDir ?? "", config.extensionPath ?? "");
+
+  if (config.localBackendPath) {
+    const session = await mkdtemp(join(tmpdir(), "dafny-ipm-"));
+    try {
+      const path = join(session, "proof.dfy");
+      await writeFile(path, source, "utf8");
+      const invocation = localAnalysisCommand(config.localBackendPath, path, scriptsDir, Boolean(config.noSolve));
+      return await runAnalysis(invocation, config.timeoutMs, signal, onOutput);
+    } finally {
+      await rm(session, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }
+
+  const container = await runningContainer(config, signal);
+  const invocation = await buildDockerInvocation(source, config, container, scriptsDir);
+  return runAnalysis(invocation, config.timeoutMs, signal, onOutput);
 }

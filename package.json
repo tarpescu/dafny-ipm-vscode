@@ -21,30 +21,13 @@
   "contributes": {
     "languages": [{ "id": "dafny", "extensions": [".dfy"] }],
     "commands": [
-      {
-        "command": "dafnyIpm.startProof",
-        "title": "Start Proof",
-        "category": "Dafny IPM"
-      },
-      { "command": "dafnyIpm.openNavigator", "title": "Navigator de demonstrație", "category": "Dafny IPM", "icon": "$(type-hierarchy-sub)" },
-      { "command": "dafnyIpm.previousStep", "title": "Pasul anterior", "category": "Dafny IPM", "enablement": "dafnyIpm.navigatorReady" },
-      { "command": "dafnyIpm.nextStep", "title": "Pasul următor", "category": "Dafny IPM", "enablement": "dafnyIpm.navigatorReady" }
+      { "command": "dafnyIpm.openNavigator", "title": "Condiții de demonstrare", "category": "Dafny IPM", "icon": "$(type-hierarchy-sub)" },
+      { "command": "dafnyIpm.previousStep", "title": "Condiția anterioară", "category": "Dafny IPM", "enablement": "dafnyIpm.navigatorReady" },
+      { "command": "dafnyIpm.nextStep", "title": "Condiția următoare", "category": "Dafny IPM", "enablement": "dafnyIpm.navigatorReady" }
     ],
     "menus": {
       "editor/title": [{ "command": "dafnyIpm.openNavigator", "when": "resourceExtname == .dfy", "group": "navigation" }]
     },
-    "taskDefinitions": [
-      {
-        "type": "dafny-ipm",
-        "required": ["example"],
-        "properties": {
-          "example": {
-            "type": "string",
-            "description": "The Dafny file used in the proof session."
-          }
-        }
-      }
-    ],
     "configuration": {
       "title": "Dafny IPM",
       "properties": {
@@ -54,10 +37,16 @@
           "scope": "machine-overridable",
           "description": "Absolute path to a prepared Windows IPM backend. Leave empty to use Docker."
         },
-        "dafnyIpm.dockerCommand": { "type": "string", "default": "docker", "scope": "machine-overridable", "description": "Docker executable for the proof navigator." },
-        "dafnyIpm.container": { "type": "string", "default": "", "description": "Running IPM container. When empty, the navigator detects ipm-work or starts the aipmda image." },
+        "dafnyIpm.pythonScriptsDir": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "description": "Optional local directory containing modified dafny-incipm.py, smtinc.py and ipm_locations.py. When empty, auto-detects ../aipmda-work if present."
+        },
+        "dafnyIpm.dockerCommand": { "type": "string", "default": "docker", "scope": "machine-overridable", "description": "Docker executable for the proof conditions view." },
+        "dafnyIpm.container": { "type": "string", "default": "", "description": "Running IPM container. When empty, the extension detects ipm-work or starts the aipmda image." },
         "dafnyIpm.prototypeDir": { "type": "string", "default": "/app/workdir", "description": "Directory containing dafny-incipm.py in a running container." },
-        "dafnyIpm.stepTimeoutSeconds": { "type": "number", "default": 120, "minimum": 1, "description": "Maximum wait for each IPM prompt, in seconds." }
+        "dafnyIpm.stepTimeoutSeconds": { "type": "number", "default": 120, "minimum": 1, "description": "Maximum wait for the non-interactive IPM backend, in seconds." }
       }
     }
   },

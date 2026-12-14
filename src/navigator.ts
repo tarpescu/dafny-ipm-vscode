@@ -1,16 +1,20 @@
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import * as vscode from "vscode";
-import { replay } from "./backend";
-import { renderSnapshot, statusMarkup, webviewShell } from "./navigatorView";
-import { clean } from "./parser";
-import { findIpmLemma, IpmLemma } from "./proofScript";
-import { buildTimeline, stepAtLine, Timeline } from "./timeline";
+import { analyzeFile } from "./backend";
+import { formatHoverMarkdown, renderConditionsView, statusMarkup, webviewShell } from "./navigatorView";
+import {
+  AnalysisResult,
+  clean,
+  conditionIndexAtPosition,
+  conditionsAtPosition,
+} from "./parser";
+import { hasIpmAnnotations } from "./proofScript";
 
 interface Cached {
   version: number;
   abort: AbortController;
-  promise: Promise<Timeline>;
+  promise: Promise<AnalysisResult>;
 }
 
 export class ProofNavigator implements vscode.HoverProvider, vscode.Disposable {
@@ -23,7 +27,7 @@ export class ProofNavigator implements vscode.HoverProvider, vscode.Disposable {
   private document?: vscode.TextDocument;
   private column = vscode.ViewColumn.One;
   private panel?: vscode.WebviewPanel;
-  private trace?: Timeline;
+  private analysis?: AnalysisResult;
   private selected = 0;
   private revision = 0;
   private timer?: NodeJS.Timeout;
@@ -31,23 +35,32 @@ export class ProofNavigator implements vscode.HoverProvider, vscode.Disposable {
 
   constructor(private readonly extension: vscode.Uri) {
     const icon = (name: string) => vscode.Uri.joinPath(extension, "media", name);
-    this.checkpoints = vscode.window.createTextEditorDecorationType({ gutterIconPath: icon("checkpoint.svg"), gutterIconSize: "contain" });
-    this.current = vscode.window.createTextEditorDecorationType({
-      gutterIconPath: icon("current.svg"), gutterIconSize: "contain", isWholeLine: true,
-      backgroundColor: new vscode.ThemeColor("editor.rangeHighlightBackground"),
-      borderWidth: "0 0 0 2px", borderStyle: "solid", borderColor: new vscode.ThemeColor("focusBorder"),
+    this.checkpoints = vscode.window.createTextEditorDecorationType({
+      gutterIconPath: icon("checkpoint.svg"),
+      gutterIconSize: "contain",
     });
-    this.subscriptions.push(this.checkpoints, this.current, this.log,
+    this.current = vscode.window.createTextEditorDecorationType({
+      gutterIconPath: icon("current.svg"),
+      gutterIconSize: "contain",
+      isWholeLine: true,
+      backgroundColor: new vscode.ThemeColor("editor.rangeHighlightBackground"),
+      borderWidth: "0 0 0 2px",
+      borderStyle: "solid",
+      borderColor: new vscode.ThemeColor("focusBorder"),
+    });
+    this.subscriptions.push(
+      this.checkpoints,
+      this.current,
+      this.log,
       vscode.languages.registerHoverProvider({ scheme: "file", pattern: "**/*.dfy" }, this),
       vscode.commands.registerCommand("dafnyIpm.openNavigator", (uri?: vscode.Uri) => this.open(uri)),
       vscode.commands.registerCommand("dafnyIpm.nextStep", () => this.jump(this.selected + 1)),
       vscode.commands.registerCommand("dafnyIpm.previousStep", () => this.jump(this.selected - 1)),
       vscode.window.onDidChangeTextEditorSelection(({ textEditor, selections }) => {
-        if (textEditor.document !== this.document || !this.trace || !selections.length) return;
-        const line = selections[0].active.line;
-        if (line < this.trace.lemma.ipmLine || line > this.trace.lemma.lastLine || line === this.trace.frames[this.selected].line) return;
-        const next = stepAtLine(this.trace.frames, line);
-        if (next !== this.selected) this.display(next);
+        if (textEditor.document !== this.document || !this.analysis || !selections.length) return;
+        const pos = selections[0].active;
+        const next = conditionIndexAtPosition(this.analysis.conditions, pos.line, pos.character);
+        if (next >= 0 && next !== this.selected) this.display(next);
       }),
       vscode.window.onDidChangeVisibleTextEditors(() => this.decorate()),
       vscode.workspace.onDidChangeTextDocument(({ document, contentChanges }) => {
@@ -102,74 +115,82 @@ export class ProofNavigator implements vscode.HoverProvider, vscode.Disposable {
     };
   }
 
-  private timeline(document: vscode.TextDocument, lemma: IpmLemma) {
+  private analyze(document: vscode.TextDocument): Promise<AnalysisResult> {
     const cached = this.cache.get(document);
     if (cached?.version === document.version) return cached.promise;
     this.drop(document);
     const config = vscode.workspace.getConfiguration("dafnyIpm", document.uri);
     const abort = new AbortController();
-    const promise = replay(document.getText(), lemma, {
-      localBackendPath: config.get<string>("localBackendPath", "").trim(),
-      dockerCommand: config.get("dockerCommand", "docker"), container: config.get<string>("container", "").trim(),
-      prototypeDir: config.get("prototypeDir", "/app/workdir"), timeoutMs: config.get<number>("stepTimeoutSeconds", 120) * 1000,
-    }, abort.signal, this.sessionLog(document, abort.signal)).then(run => buildTimeline(lemma, run));
-    vscode.window.setStatusBarMessage("$(sync~spin) Dafny IPM · Se calculează pașii demonstrației", promise);
+    const promise = analyzeFile(
+      document.getText(),
+      {
+        localBackendPath: config.get<string>("localBackendPath", "").trim(),
+        pythonScriptsDir: config.get<string>("pythonScriptsDir", "").trim(),
+        extensionPath: this.extension.fsPath,
+        dockerCommand: config.get("dockerCommand", "docker"),
+        container: config.get<string>("container", "").trim(),
+        prototypeDir: config.get("prototypeDir", "/app/workdir"),
+        timeoutMs: config.get<number>("stepTimeoutSeconds", 120) * 1000,
+      },
+      abort.signal,
+      this.sessionLog(document, abort.signal),
+    );
+    vscode.window.setStatusBarMessage("$(sync~spin) Dafny IPM · Se extrag condițiile {:ipm}", promise);
     const entry = { version: document.version, abort, promise };
     this.cache.set(document, entry);
-    void promise.catch(() => { if (this.cache.get(document) === entry) this.cache.delete(document); });
+    void promise.catch(() => {
+      if (this.cache.get(document) === entry) this.cache.delete(document);
+    });
     return promise;
   }
 
-  async provideHover(document: vscode.TextDocument, position: vscode.Position, token: vscode.CancellationToken) {
-    const lemma = findIpmLemma(document.getText());
-    if (!lemma || position.line < lemma.ipmLine || position.line > lemma.lastLine) return;
+  async provideHover(
+    document: vscode.TextDocument,
+    position: vscode.Position,
+    token: vscode.CancellationToken,
+  ): Promise<vscode.Hover | undefined> {
+    if (!hasIpmAnnotations(document.getText())) return;
     const version = document.version;
-    const md = new vscode.MarkdownString();
     try {
-      const trace = await this.timeline(document, lemma);
+      const result = await this.analyze(document);
       if (token.isCancellationRequested || document.version !== version) return;
-      const index = stepAtLine(trace.frames, position.line);
-      const frame = trace.frames[index];
-      md.appendMarkdown("**Dafny IPM** · După linia " + (frame.line + 1) + "\n\n");
-      if (frame.tactic) md.appendCodeblock(frame.tactic, "text");
-      if (!frame.state) {
-        md.appendText("Toate obiectivele sunt închise.");
-      } else {
-        const state = frame.state;
-        const count = state.goalsRemaining ?? (1 + state.otherGoals.length);
-        md.appendText(count === 1 ? "1 obiectiv deschis" : count + " obiective deschise");
-        md.appendMarkdown("\n\n**De demonstrat**\n");
-        md.appendCodeblock(state.goal, "dafny");
-        const facts = [
-          ...frame.changes.removed.map(h => "- " + h),
-          ...state.hypotheses.map(h => (index && frame.changes.added.includes(h) ? "+ " : "  ") + h),
-        ];
-        if (facts.length) {
-          md.appendMarkdown("\n**Ipoteze**\n");
-          md.appendCodeblock(facts.join("\n"), "diff");
-        }
-        if (state.otherGoals.length) md.appendCodeblock(state.otherGoals.join("\n"), "text");
-      }
+      const matched = conditionsAtPosition(result.conditions, position.line, position.character);
+      if (!matched.length) return;
+      const md = new vscode.MarkdownString(formatHoverMarkdown(matched));
+      const first = matched[0];
+      const maxLine = Math.max(0, document.lineCount - 1);
+      const startLine = Math.min(Math.max(0, first.clauseLine), maxLine);
+      const endLine = Math.min(Math.max(startLine, first.endLine), maxLine);
+      const range = new vscode.Range(
+        new vscode.Position(startLine, Math.max(0, first.clauseColumn)),
+        new vscode.Position(endLine, Math.max(0, first.endColumn)),
+      );
+      return new vscode.Hover(md, range);
     } catch (error) {
       if (token.isCancellationRequested || document.version !== version) return;
+      const md = new vscode.MarkdownString();
       md.appendText("Dafny IPM · " + errorText(error));
+      return new vscode.Hover(md);
     }
-    return new vscode.Hover(md);
   }
 
   private ensurePanel() {
     if (this.panel) return this.panel;
     const media = vscode.Uri.joinPath(this.extension, "media");
     const out = vscode.Uri.joinPath(this.extension, "out");
-    const panel = vscode.window.createWebviewPanel("dafnyIpm.navigator", "Dafny IPM · Navigator",
+    const panel = vscode.window.createWebviewPanel(
+      "dafnyIpm.navigator",
+      "Dafny IPM · Condiții",
       { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
-      { enableScripts: true, localResourceRoots: [media, out] });
+      { enableScripts: true, localResourceRoots: [media, out] },
+    );
     this.panel = panel;
     panel.webview.onDidReceiveMessage(message => {
       if (panel !== this.panel) return;
       if (message?.type === "ready") this.post();
       else if (message?.revision === this.revision) {
-        if (message.type === "jump") void this.jump(message.index).catch(error => vscode.window.showErrorMessage(errorText(error)));
+        if (message.type === "jump")
+          void this.jump(message.index).catch(error => vscode.window.showErrorMessage(errorText(error)));
         if (message.type === "retry" && this.document) void this.load(this.document);
       }
     });
@@ -178,20 +199,26 @@ export class ProofNavigator implements vscode.HoverProvider, vscode.Disposable {
       this.document = undefined;
       this.invalidate();
     });
-    panel.webview.html = webviewShell(panel.webview,
+    panel.webview.html = webviewShell(
+      panel.webview,
       panel.webview.asWebviewUri(vscode.Uri.joinPath(media, "navigator.css")).toString(),
-      panel.webview.asWebviewUri(vscode.Uri.joinPath(out, "webview.js")).toString());
+      panel.webview.asWebviewUri(vscode.Uri.joinPath(out, "webview.js")).toString(),
+    );
     return panel;
   }
 
   private async open(uri?: vscode.Uri) {
     try {
       const active = vscode.window.activeTextEditor?.document;
-      const target = uri ?? (active?.uri.scheme === "file" && active.fileName.toLowerCase().endsWith(".dfy") ? active.uri :
-        this.document?.uri ?? vscode.Uri.joinPath(this.extension, "examples", "example1.dfy"));
+      const target =
+        uri ??
+        (active?.uri.scheme === "file" && active.fileName.toLowerCase().endsWith(".dfy")
+          ? active.uri
+          : this.document?.uri ?? vscode.Uri.joinPath(this.extension, "examples", "example1.dfy"));
       const document = await vscode.workspace.openTextDocument(target);
-      const editor = vscode.window.visibleTextEditors.find(e => e.document === document) ??
-        await vscode.window.showTextDocument(document, { viewColumn: this.column, preview: false });
+      const editor =
+        vscode.window.visibleTextEditors.find(e => e.document === document) ??
+        (await vscode.window.showTextDocument(document, { viewColumn: this.column, preview: false }));
       this.column = editor.viewColumn ?? vscode.ViewColumn.One;
       this.document = document;
       const panel = this.ensurePanel();
@@ -205,36 +232,41 @@ export class ProofNavigator implements vscode.HoverProvider, vscode.Disposable {
   private invalidate() {
     this.revision++;
     clearTimeout(this.timer);
-    this.trace = undefined;
+    this.analysis = undefined;
     this.decorate();
     void vscode.commands.executeCommand("setContext", "dafnyIpm.navigatorReady", false);
   }
 
   private schedule() {
     this.invalidate();
-    this.markup = statusMarkup("Actualizez starea demonstrației…");
+    this.markup = statusMarkup("Actualizez condițiile de demonstrare…");
     this.post();
-    this.timer = setTimeout(() => { if (this.document) void this.load(this.document); }, 550);
+    this.timer = setTimeout(() => {
+      if (this.document) void this.load(this.document);
+    }, 550);
   }
 
   private async load(document: vscode.TextDocument, opening = false) {
     this.invalidate();
     const revision = this.revision;
-    const lemma = findIpmLemma(document.getText());
-    this.markup = statusMarkup(lemma ? "Citesc obiectivele din backendul IPM…" : "Deschide o lemă cu postcondiția marcată {:ipm}.");
+    const hasIpm = hasIpmAnnotations(document.getText());
+    this.markup = statusMarkup(
+      hasIpm
+        ? "Extrag condițiile {:ipm} din backend…"
+        : "Deschide un fișier Dafny care conține cel puțin o condiție marcată cu {:ipm}.",
+    );
     this.post();
-    if (!lemma) return;
+    if (!hasIpm) return;
     try {
-      const trace = await this.timeline(document, lemma);
+      const result = await this.analyze(document);
       if (revision !== this.revision) return;
-      this.trace = trace;
-      const line = this.sourceEditor()?.selection.active.line ?? 0;
-      const outside = line < lemma.ipmLine || line > lemma.lastLine;
-      const firstCase = trace.frames.findIndex(f => f.tactic?.startsWith("case "));
-      const index = outside && opening ? Math.max(0, firstCase) : stepAtLine(trace.frames, line);
+      this.analysis = result;
+      const pos = this.sourceEditor()?.selection.active;
+      const matched = pos ? conditionIndexAtPosition(result.conditions, pos.line, pos.character) : -1;
+      const index = matched >= 0 ? matched : 0;
       this.display(index);
-      void vscode.commands.executeCommand("setContext", "dafnyIpm.navigatorReady", true);
-      if (outside && opening) await this.jump(index);
+      void vscode.commands.executeCommand("setContext", "dafnyIpm.navigatorReady", result.conditions.length > 0);
+      if (opening && matched < 0 && result.conditions.length > 0) await this.jump(index);
     } catch (error) {
       if (revision !== this.revision) return;
       this.markup = statusMarkup(errorText(error), true);
@@ -243,27 +275,34 @@ export class ProofNavigator implements vscode.HoverProvider, vscode.Disposable {
   }
 
   private sourceEditor() {
-    return vscode.window.visibleTextEditors.find(editor => editor.document === this.document && editor.viewColumn === this.column) ??
-      vscode.window.visibleTextEditors.find(editor => editor.document === this.document);
+    return (
+      vscode.window.visibleTextEditors.find(editor => editor.document === this.document && editor.viewColumn === this.column) ??
+      vscode.window.visibleTextEditors.find(editor => editor.document === this.document)
+    );
   }
 
   private async jump(index: number) {
-    const trace = this.trace;
+    const analysis = this.analysis;
     const document = this.document;
-    if (!trace || !document || !Number.isInteger(index) || index < 0 || index >= trace.frames.length) return;
-    const editor = this.sourceEditor() ?? await vscode.window.showTextDocument(document, { viewColumn: this.column, preserveFocus: true });
-    if (trace !== this.trace || document !== this.document) return;
-    const line = document.lineAt(trace.frames[index].line);
-    const at = line.range.start.translate(0, line.firstNonWhitespaceCharacterIndex);
+    if (!analysis || !document || !Number.isInteger(index) || index < 0 || index >= analysis.conditions.length) return;
+    const editor =
+      this.sourceEditor() ??
+      (await vscode.window.showTextDocument(document, { viewColumn: this.column, preserveFocus: true }));
+    if (analysis !== this.analysis || document !== this.document) return;
+    const cond = analysis.conditions[index];
+    const lineIdx = Math.min(Math.max(0, cond.line), Math.max(0, document.lineCount - 1));
+    const docLine = document.lineAt(lineIdx);
+    const colIdx = Math.min(Math.max(0, cond.column), docLine.text.length);
+    const at = new vscode.Position(lineIdx, colIdx);
     editor.selection = new vscode.Selection(at, at);
-    editor.revealRange(line.range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+    editor.revealRange(docLine.range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
     this.display(index);
   }
 
   private display(index: number) {
-    if (!this.trace || !this.document) return;
-    this.selected = index;
-    this.markup = renderSnapshot(this.trace, index, basename(this.document.fileName));
+    if (!this.analysis || !this.document) return;
+    this.selected = Math.max(0, Math.min(index, Math.max(0, this.analysis.conditions.length - 1)));
+    this.markup = renderConditionsView(this.analysis, this.selected, basename(this.document.fileName));
     this.post();
     this.decorate();
   }
@@ -274,10 +313,24 @@ export class ProofNavigator implements vscode.HoverProvider, vscode.Disposable {
 
   private decorate() {
     for (const editor of vscode.window.visibleTextEditors) {
-      const frames = editor.document === this.document ? this.trace?.frames : undefined;
-      const ranges = frames?.map(frame => editor.document.lineAt(frame.line).range) ?? [];
-      editor.setDecorations(this.checkpoints, ranges.filter((_, i) => i !== this.selected));
-      editor.setDecorations(this.current, ranges[this.selected] ? [ranges[this.selected]] : []);
+      const conditions = editor.document === this.document ? this.analysis?.conditions : undefined;
+      if (!conditions?.length) {
+        editor.setDecorations(this.checkpoints, []);
+        editor.setDecorations(this.current, []);
+        continue;
+      }
+      const maxLine = Math.max(0, editor.document.lineCount - 1);
+      const selectedLine = Math.min(Math.max(0, conditions[this.selected]?.line ?? 0), maxLine);
+      const otherLines = new Set<number>();
+      for (const cond of conditions) {
+        const l = Math.min(Math.max(0, cond.line), maxLine);
+        if (l !== selectedLine) otherLines.add(l);
+      }
+      editor.setDecorations(
+        this.checkpoints,
+        [...otherLines].map(l => editor.document.lineAt(l).range),
+      );
+      editor.setDecorations(this.current, [editor.document.lineAt(selectedLine).range]);
     }
   }
 

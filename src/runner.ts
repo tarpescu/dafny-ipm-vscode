@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
-import { ACTIVE_PROMPT, clean, parseFinalProof, parseGoalList, parseLastState, ProofState, waitingForInput } from "./parser";
-import { TacticStep } from "./proofScript";
+import { AnalysisResult, clean, parseConditionsOutput } from "./parser";
 
 export interface Invocation {
   command: string;
@@ -10,98 +9,107 @@ export interface Invocation {
   input?: string;
 }
 
-export interface RunResult {
-  initial: ProofState | null;
-  steps: { step: TacticStep; state: ProofState | null }[];
-  finished: boolean;
-}
-
-export function runProof(processSpec: Invocation, tactics: TacticStep[], timeout: number, signal: AbortSignal,
-  onOutput?: (chunk: string) => void): Promise<RunResult> {
+// Run the non-interactive Python backend once and collect all {:ipm} verification
+// conditions with their (line, column) positions. Never prompts for user input.
+export function runAnalysis(
+  processSpec: Invocation,
+  timeout: number,
+  signal: AbortSignal,
+  onOutput?: (chunk: string) => void,
+): Promise<AnalysisResult> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     const child = spawn(processSpec.command, processSpec.args, {
-      cwd: processSpec.cwd, env: processSpec.env, windowsHide: true, stdio: "pipe",
+      cwd: processSpec.cwd,
+      env: processSpec.env,
+      windowsHide: true,
+      stdio: "pipe",
     });
-    const result: RunResult = { initial: null, steps: [], finished: false };
-    let sent = 0;
-    let readingList = false;
-    let stopping = false;
-    let failure: Error | undefined;
-    let turn = "";
-    let diagnostic = "";
-    let timer: NodeJS.Timeout;
-    let killTimer: NodeJS.Timeout;
 
-    function stop(error?: Error) {
-      if (error) failure ??= error;
-      if (stopping) return;
-      stopping = true;
+    let stdout = "";
+    let diagnostic = "";
+    let finished = false;
+    let failure: Error | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+
+    function abortProcess(error: Error) {
+      failure ??= error;
+      if (finished) return;
+      finished = true;
       clearTimeout(timer);
-      if (child.stdin.writable) child.stdin.end(":quit\n");
-      // Give the REPL a chance to release Dafny, Boogie and the session directory.
-      killTimer = setTimeout(() => child.kill(), 2500);
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+      killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }, 2000);
     }
-    const abort = () => stop(new Error("Sesiune anulată."));
-    const armTimer = () => {
+
+    const onAbort = () => abortProcess(new Error("Analiză anulată."));
+    const timer = setTimeout(
+      () => abortProcess(new Error("Backendul IPM nu a răspuns la timp.")),
+      timeout,
+    );
+
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      stdout += chunk;
+      diagnostic = (diagnostic + chunk).slice(-4000);
+      onOutput?.(chunk);
+    });
+
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      diagnostic = (diagnostic + chunk).slice(-4000);
+      onOutput?.(chunk);
+    });
+
+    child.stdin.on("error", (error: NodeJS.ErrnoException) => {
+      if (error.code !== "EPIPE" && error.code !== "EOF") {
+        abortProcess(error);
+      }
+    });
+
+    child.on("error", error => {
+      failure ??= error;
+    });
+
+    child.on("close", code => {
+      finished = true;
       clearTimeout(timer);
-      timer = setTimeout(() => stop(new Error("Backendul IPM nu a răspuns la timp.")), timeout);
-    };
-    function send(line: string) {
-      turn = "";
-      child.stdin.write(line + "\n");
-      armTimer();
-    }
-    function receive(text: string) {
-      onOutput?.(text);
-      diagnostic = (diagnostic + text).slice(-3000);
-      if (stopping) return;
-      turn += text;
-      if (!waitingForInput(turn)) return;
-      const output = clean(turn);
-      // A redraw of the previous prompt is not an answer to a new command.
-      if (!output.includes("current goal:")) return;
-      const problem = output.match(/^(?:Error while processing file:|\[.*?\] Error:|Traceback \(most recent call last\):|Error:).+$/m);
-      if (problem) { stop(new Error(problem[0])); return; }
-      if (!readingList && output.includes(ACTIVE_PROMPT)) {
-        readingList = true;
-        send(":show");
+      if (killTimer) clearTimeout(killTimer);
+      signal.removeEventListener("abort", onAbort);
+
+      if (failure) {
+        reject(failure);
         return;
       }
-      const state = readingList ? parseGoalList(output) : parseLastState(output);
-      readingList = false;
-      if (!state) { stop(new Error("Backendul nu a returnat starea obiectivelor.")); return; }
-      if (sent === 0) result.initial = state;
-      else result.steps.push({ step: tactics[sent - 1], state });
-      if (sent === tactics.length) stop();
-      else send(tactics[sent++].tactic);
-    }
 
-    child.stdout.setEncoding("utf8").on("data", receive);
-    child.stderr.setEncoding("utf8").on("data", (text: string) => {
-      onOutput?.(text);
-      diagnostic = (diagnostic + text).slice(-3000);
-    });
-    child.stdin.on("error", (error: NodeJS.ErrnoException) => {
-      if (error.code !== "EPIPE" && error.code !== "EOF") stop(error);
-    });
-    child.on("error", error => { failure ??= error; });
-    child.on("close", code => {
-      clearTimeout(timer);
-      clearTimeout(killTimer);
-      signal.removeEventListener("abort", abort);
-      if (!failure && !stopping && code === 0 && parseFinalProof(turn) !== null) {
-        result.finished = true;
-        if (sent) result.steps.push({ step: tactics[sent - 1], state: null });
-      } else if (!failure && (!stopping || code !== 0)) {
-        const where = sent ? " după linia " + (tactics[sent - 1].line + 1) : "";
-        failure = new Error("Backendul s-a oprit" + where + ".\n" + clean(diagnostic).trim().slice(-1000));
+      const parsed = parseConditionsOutput(stdout);
+      if (code === 0 && parsed) {
+        resolve(parsed);
+        return;
       }
-      if (failure) reject(failure);
-      else resolve(result);
+
+      const tail = clean(diagnostic).trim().slice(-1000);
+      if (code !== 0) {
+        reject(new Error(`Backendul IPM s-a oprit cu codul ${code ?? "necunoscut"}.\n${tail}`));
+        return;
+      }
+      reject(new Error(`Backendul IPM nu a returnat rezultatul JSON cu condițiile {:ipm}.\n${tail}`));
     });
-    signal.addEventListener("abort", abort, { once: true });
-    armTimer();
-    if (processSpec.input) child.stdin.write(processSpec.input);
+
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    // Deliver input payload (if any) and close stdin immediately — non-interactive!
+    if (processSpec.input) {
+      child.stdin.end(processSpec.input);
+    } else {
+      child.stdin.end();
+    }
   });
 }

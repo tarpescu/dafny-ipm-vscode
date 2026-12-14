@@ -48,7 +48,23 @@ section { padding: 16px 0; border-bottom: 1px solid var(--line); }
 .branch[data-status="active"] { color: var(--selected-ink); background: var(--selected); border-color: var(--vscode-focusBorder); }
 .branch[data-status="active"] small { color: inherit; }
 .branch[data-status="active"]:hover { background: var(--selected); }
-.branch[data-status="closed"] small, .added .sign { color: var(--vscode-testing-iconPassed); }
+.branch[data-status="closed"] small, .added .sign, [data-status="closed"] { color: var(--vscode-testing-iconPassed); }
+.cond-list { list-style: none; padding: 0; margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.cond-item {
+  width: 100%; text-align: left; display: flex; flex-direction: column; gap: 4px;
+  color: var(--vscode-foreground); background: var(--vscode-editorWidget-background); border-color: var(--line);
+}
+.cond-item.selected {
+  color: var(--selected-ink); background: var(--selected); border-color: var(--vscode-focusBorder);
+}
+.cond-item.selected:hover { background: var(--selected); }
+.cond-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; width: 100%; }
+.cond-meta { font-size: 0.9em; color: var(--soft); }
+.cond-item.selected .cond-meta, .cond-item.selected .cond-badge { color: inherit; }
+.cond-badge { white-space: nowrap; }
+.cond-item[data-status="closed"] .cond-badge { color: var(--vscode-testing-iconPassed); }
+.cond-item.selected[data-status="closed"] .cond-badge { color: inherit; }
+.cond-preview { display: block; font-size: 0.95em; }
 .goal { display: block; margin-top: 6px; }
 .hyp-title { margin: 17px 0 6px; }
 .facts { list-style: none; padding: 0; }

@@ -7,6 +7,14 @@ export interface IpmLemma {
   bodyEnd: number;
 }
 
+export interface IpmAnnotation {
+  index: number;
+  kind: string;
+  attribute: "ipm" | "ipm_wf";
+  line: number; // 0-based line of {:ipm}
+  column: number; // 0-based column of {:ipm}
+}
+
 export interface TacticStep {
   line: number;
   tactic: string;
@@ -17,10 +25,19 @@ export function maskComments(source: string): string {
   const chars = source.split("");
   let depth = 0;
   let quoted = false;
+  let verbatim = false;
   for (let i = 0; i < chars.length; i++) {
-    if (!depth && quoted) {
+    if (!depth && verbatim) {
+      if (chars[i] === '"') {
+        if (chars[i + 1] === '"') i++;
+        else verbatim = false;
+      }
+    } else if (!depth && quoted) {
       if (chars[i] === "\\") i++;
       else if (chars[i] === '"') quoted = false;
+    } else if (!depth && source.startsWith('@"', i)) {
+      verbatim = true;
+      i++;
     } else if (!depth && chars[i] === '"') {
       quoted = true;
     } else if (!depth && source.startsWith("//", i)) {
@@ -39,7 +56,17 @@ export function maskComments(source: string): string {
 }
 
 function structuralText(code: string): string {
-  return code.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'/g, literal => literal.replace(/[^\n]/g, "~"));
+  return code.replace(/@"(?:""|[^"])*"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'/g, literal =>
+    literal.replace(/[^\n]/g, "~"),
+  );
+}
+
+function lineColAt(source: string, offset: number): { line: number; column: number } {
+  const prefix = source.slice(0, offset);
+  const lastNl = prefix.lastIndexOf("\n");
+  const line = prefix.split("\n").length - 1;
+  const column = lastNl < 0 ? offset : offset - lastNl - 1;
+  return { line, column };
 }
 
 function lineAt(source: string, offset: number): number {
@@ -53,6 +80,58 @@ function closingBrace(code: string, open: number): number {
     if (code[i] === "}" && --depth === 0) return i;
   }
   return -1;
+}
+
+const CLAUSE_WORDS = new Set(["ensures", "assert", "invariant", "decreases", "requires", "var", "assume", "expect"]);
+
+function detectClauseKind(code: string, attrStart: number): string {
+  let pos = attrStart;
+  while (true) {
+    let j = pos - 1;
+    while (j >= 0 && /\s/.test(code[j])) j--;
+    if (j < 0) return "other";
+    if (code[j] === "}") {
+      let k = j - 1;
+      let depth = 1;
+      while (k >= 0 && depth > 0) {
+        if (code[k] === "}") depth++;
+        else if (code[k] === "{") depth--;
+        k--;
+      }
+      const open = k + 1;
+      if (open >= 0 && code[open + 1] === ":") {
+        pos = open;
+        continue;
+      }
+      return "other";
+    }
+    if (/[A-Za-z0-9_]/.test(code[j])) {
+      let k = j;
+      while (k >= 0 && /[A-Za-z0-9_]/.test(code[k])) k--;
+      const word = code.slice(k + 1, j + 1);
+      return CLAUSE_WORDS.has(word) ? word : "other";
+    }
+    return "other";
+  }
+}
+
+// Find ALL {:ipm} and {:ipm_wf} annotations in the file (across all lemmas/methods/functions).
+export function findAllIpmAnnotations(source: string): IpmAnnotation[] {
+  const code = structuralText(maskComments(source));
+  const pattern = /\{:\s*(ipm_wf|ipm)\s*\}/g;
+  const found: IpmAnnotation[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(code)) !== null) {
+    const attribute = match[1] as "ipm" | "ipm_wf";
+    const { line, column } = lineColAt(code, match.index);
+    const kind = attribute === "ipm_wf" ? "wf" : detectClauseKind(code, match.index);
+    found.push({ index: found.length, kind, attribute, line, column });
+  }
+  return found;
+}
+
+export function hasIpmAnnotations(source: string): boolean {
+  return findAllIpmAnnotations(source).length > 0;
 }
 
 export function findIpmLemma(source: string): IpmLemma | undefined {

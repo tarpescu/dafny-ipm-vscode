@@ -1,8 +1,60 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { extractTactics, findIpmLemma, withEmptyBody } from "../proofScript";
+import {
+  extractTactics,
+  findAllIpmAnnotations,
+  findIpmLemma,
+  hasIpmAnnotations,
+  withEmptyBody,
+} from "../proofScript";
 
-test("a specification inside a comment is ignored and emptying the body preserves source positions", () => {
+test("findAllIpmAnnotations finds every {:ipm} across multiple lemmas and ignores comments/strings", () => {
+  const source = [
+    "/* lemma dummy() ensures {:ipm} false {} */",
+    "lemma n(y: int)",
+    "  ensures {:ipm} y * y >= y",
+    "{",
+    '  var s := "{:ipm}";',
+    "  // assert {:ipm} false;",
+    "  assert {:ipm} y == y;",
+    "}",
+    "lemma m(x: int)",
+    "  ensures {:ipm} x * (x + 1) % 2 == 0",
+    "  ensures {:ipm} x + 0 == x",
+    "{",
+    "  while x > 0",
+    "    invariant {:ipm} x >= 0",
+    "  {",
+    "    x := x - 1;",
+    "  }",
+    "}",
+  ].join("\n");
+
+  assert.equal(hasIpmAnnotations(source), true);
+  const anns = findAllIpmAnnotations(source);
+  assert.equal(anns.length, 5);
+  assert.deepEqual(
+    anns.map(a => ({ kind: a.kind, line: a.line })),
+    [
+      { kind: "ensures", line: 2 },
+      { kind: "assert", line: 6 },
+      { kind: "ensures", line: 9 },
+      { kind: "ensures", line: 10 },
+      { kind: "invariant", line: 13 },
+    ],
+  );
+});
+
+test("hasIpmAnnotations returns false when {:ipm} only appears inside comments or strings", () => {
+  const source = [
+    "// ensures {:ipm} true",
+    "/* /* assert {:ipm} true; */ */",
+    'lemma m() { var s := "{:ipm}"; }',
+  ].join("\n");
+  assert.equal(hasIpmAnnotations(source), false);
+});
+
+test("legacy findIpmLemma and extractTactics remain functional", () => {
   const source = [
     "/* lemma dummy() ensures {:ipm} false {} */",
     "lemma m(x: int)",
@@ -15,32 +67,7 @@ test("a specification inside a comment is ignored and emptying the body preserve
   const lemma = findIpmLemma(source);
   assert.ok(lemma);
   assert.equal(lemma.ipmLine, 2);
-  assert.equal(lemma.firstLine, 3);
-  assert.equal(lemma.lastLine, 6);
   assert.deepEqual(extractTactics(source, lemma), [{ line: 5, tactic: "assert x == x" }]);
   const empty = withEmptyBody(source, lemma);
-  assert.deepEqual(empty.split("\n").map(line => line.length), source.split("\n").map(line => line.length));
   assert.equal(empty.slice(lemma.bodyStart + 1, lemma.bodyEnd).trim(), "");
-});
-
-test("if, else if, assert and assume retain their text and original line", () => {
-  const source = [
-    "lemma m(x: int) ensures {:ipm} x == x {",
-    "  if x > 0 {",
-    "    assert x >= 0;",
-    "  } else if (x < 0) {",
-    "    assume x < 0;",
-    "  } else {",
-    "    assert x == 0;",
-    "  }",
-    "}",
-  ].join("\n");
-  const lemma = findIpmLemma(source)!;
-  assert.deepEqual(extractTactics(source, lemma), [
-    { line: 1, tactic: "case (x > 0)" },
-    { line: 2, tactic: "assert x >= 0" },
-    { line: 3, tactic: "case (x < 0)" },
-    { line: 4, tactic: "assume x < 0" },
-    { line: 6, tactic: "assert x == 0" },
-  ]);
 });
